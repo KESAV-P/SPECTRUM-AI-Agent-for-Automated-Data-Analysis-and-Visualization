@@ -12,7 +12,7 @@ Open the local URL shown in the terminal (normally `http://localhost:8501`) and 
 
 ## Five-minute walkthrough
 
-1. **Introduce the prototype.** SPECTRUM has three pages: **Explore Data**, **AI Analyst**, and **About**. The Explore page works without any API key. The AI Analyst supports both an offline (keyword-based) mode and a Groq-powered mode.
+1. **Introduce the prototype.** SPECTRUM has three pages: **Explore Data**, **AI Analyst**, and **About**. The Explore page works without any API key. The analyst runs local rules and calculations.
 
 2. **Show the data profile.** On the Explore page, upload `sample_sales.csv`. The app confirms "Loaded 12 rows and 7 columns." Point out the inferred column types, the missing `profit` value, the 10-row preview, and the new **Descriptive statistics** table (count/mean/std/min/max for each numeric column).
 
@@ -30,33 +30,8 @@ Open the local URL shown in the terminal (normally `http://localhost:8501`) and 
 
 9. **Download filtered data.** Click the **Download filtered data as CSV** button to export the current filtered view.
 
-10. **Switch to the AI Analyst page.** Check the **Offline mode** checkbox (no API key required).
+10. **Plan and run a question.** Clear the filter to use all rows. Open Planning, choose a suggested question and press Use this plan. In Create & work press Analyze question.
+11. **Verify the answer.** Open Testing & debugging, choose Question and inspect the reported check, trace and execution time.
+12. **Try another schema.** Upload a text-only CSV. The plan offers a missing-value check. Upload a table with dates and a numeric measure to reveal running totals.
 
-    - **Offline correlation demo.** Ask: *"Show correlations between columns"*
-      - The keyword planner detects "correlat" and selects `correlation`.
-      - The analyst computes the full Pearson correlation matrix.
-      - A heatmap figure is generated locally.
-      - The offline reporter gives a template explanation — no API call is made.
-      - The trace shows: Planner (offline) → Analyst → Validator → Visualizer → Reporter (offline).
-
-    - **Offline outlier detection demo.** Ask: *"Find outliers in sales"*
-      - The keyword planner detects "outlier" and selects `outlier_detection`.
-      - The analyst applies IQR fences and counts rows outside Q1 − 1.5 × IQR and Q3 + 1.5 × IQR.
-      - A box-plot is shown highlighting the distribution.
-      - The result shows the fence values and outlier count.
-
-11. **Show the agent workflow (online, with API key).** Uncheck Offline mode. Ask: *"Which region had the highest sales?"* Show the planner's selected operation (grouped_analysis), the locally calculated grouped totals, the validation step, the chart, and the reporter's explanation. Point out that only the question, schema, and aggregated results are sent to Groq — not raw data rows.
-
-12. **Show the history panel.** After asking multiple questions, expand the **Previous questions** expander to review the session history.
-
-13. **Download result.** Click the **Download result as JSON** button to export the analysis result for further use.
-
-## What to say about the current limits
-
-- The first worksheet is used for Excel files.
-- Uploads are limited to 25 MB.
-- Offline mode uses keyword matching; it does not understand complex or ambiguous questions.
-- Online mode supports a fixed set of analysis operations — it does not generate or execute arbitrary Python code.
-- Correlation requires at least two numeric columns; outlier detection requires at least one.
-- Dataset rows stay in the app; in online mode, the question, column schema, and calculated aggregates are sent to Groq for planning and explanation.
-- Live AI answers require a working Groq API key and network access; the automated suite uses a mock model response.
+Excel imports use the first worksheet. Local planning supports a fixed analysis vocabulary. Reconciliation checks verify specific numerical properties; they do not establish that a question was interpreted correctly.

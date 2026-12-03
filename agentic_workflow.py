@@ -1,29 +1,27 @@
-"""Constrained Groq + LangGraph workflow for natural-language dataset analysis."""
+"""In-process planner, calculator, validator, visualizer and reporter."""
 
 from __future__ import annotations
 
-import json
 import math
+import re
 from typing import Any, TypedDict
 
 import pandas as pd
 import plotly.express as px
-from groq import Groq
-from langgraph.graph import END, START, StateGraph
+from scalar_questions import QuestionGuidance, scalar_plan, scalar_result
+from visual_actions import ACTIONS, calculate, figure_for, takeaway
+from local_workspace import profile_columns
 
 
 class AnalysisState(TypedDict, total=False):
     question: str
     dataframe: pd.DataFrame
-    client: Any
-    model: str
     plan: dict[str, Any]
     result: dict[str, Any]
     figure: Any
     explanation: str
     trace: list[dict[str, str]]
     error: str
-    offline: bool
 
 
 def _trace(state: AnalysisState, node: str, detail: str) -> list[dict[str, str]]:
@@ -34,40 +32,69 @@ def _offline_plan(question: str, frame: pd.DataFrame) -> dict:
     """Keyword-based rule planner that requires no API key."""
     q = question.lower()
 
+    def column_words(name):
+        return " ".join(re.findall(r"[^\W_]+", str(name).casefold()))
+
+    words = f" {column_words(question)} "
+
+    def mentioned(columns):
+        matches = [c for c in columns if f" {column_words(c)} " in words]
+        return max(matches, key=lambda c: len(column_words(c)), default=None)
+
+    numeric = frame.select_dtypes(include="number").columns.tolist()
+    if any(word in q for word in ["missing", "blank", "completeness", "data quality"]):
+        return {"operation": "quality", "chart_type": "Missing-value bars", "value_column": "",
+                "group_column": "", "date_column": "", "aggregation": "sum"}
+    if not numeric:
+        raise ValueError("This analysis needs a numeric column.")
+    _, dates, categories = profile_columns(frame)
+    measure = mentioned(numeric)
+    value_column = numeric[0] if measure is None else measure
+    group = mentioned(categories)
+    group_column = group if group is not None else next(iter(categories), "")
+    date = mentioned(dates)
+    date_column = date if date is not None else next(iter(dates), "")
+
     # Determine operation
-    if any(kw in q for kw in ["correlat", "relationship", "heatmap", "together"]):
+    if any(word in q for word in ["month", "what changed", "drove the change", "contributed to the change"]) and ("compar" in q or "chang" in q or "drove" in q):
+        operation = "month_comparison"
+    elif "running total" in q or "cumulative" in q:
+        operation = "cumulative"
+    elif any(kw in words.split() for kw in ["share", "shares", "contribution", "proportion", "percentage"]):
+        operation = "share"
+    elif "rank" in q or "leaderboard" in q:
+        operation = "ranking"
+    elif any(kw in q for kw in ["correlat", "relationship", "heatmap", "together"]):
         operation = "correlation"
     elif any(kw in q for kw in ["outlier", "anomal", "unusual", "extreme"]):
         operation = "outlier_detection"
     elif any(kw in q for kw in ["trend", "over time", "timeline", "by date", "time series"]):
         operation = "time_trend"
-    elif any(kw in q for kw in ["group", "by region", "by product", "by category", "per ", "each "]):
+    elif group is not None or any(kw in q for kw in ["group", "per ", "each "]):
         operation = "grouped_analysis"
-    else:
+    elif any(kw in q for kw in ["summar", "describ", "overview", "statistic", "distribution", "minimum", "maximum"]):
         operation = "numeric_summary"
+    else:
+        raise QuestionGuidance("This question is outside the offline analyst’s supported patterns. Try a total, average, summary, ranking or trend.")
 
-    # value_column: first numeric column
-    numeric_cols = frame.select_dtypes(include="number").columns.tolist()
-    value_column = numeric_cols[0] if numeric_cols else ""
+    if operation == "grouped_analysis" and not categories:
+        raise ValueError("Grouping needs a categorical column.")
+    if operation == "time_trend" and not dates:
+        raise ValueError("A time trend needs a date column.")
 
-    # group_column: first non-numeric, non-date column
-    all_cols = frame.columns.tolist()
-    date_cols = [c for c in all_cols if "date" in c.lower()]
-    non_numeric_cols = frame.select_dtypes(exclude="number").columns.tolist()
-    non_date_non_numeric = [c for c in non_numeric_cols if c not in date_cols]
-    group_column = non_date_non_numeric[0] if non_date_non_numeric else ""
-
-    # date_column: column with "date" in name, else ""
-    date_column = date_cols[0] if date_cols else ""
-
-    # aggregation
-    aggregation = "sum" if ("total" in q or "sum" in q) else "average"
+    aggregation = "sum" if ("total" in q or "sum" in q or operation == "time_trend") else "average"
+    if "average" in q or "mean" in q:
+        aggregation = "average"
 
     # chart_type
-    if operation == "correlation":
+    if operation in ACTIONS:
+        chart_type = ACTIONS[operation][1][0]
+        if operation == "ranking" and "average" not in q and "mean" not in q:
+            aggregation = "sum"
+    elif operation == "correlation":
         chart_type = "heatmap"
     elif operation == "outlier_detection":
-        chart_type = "scatter"
+        chart_type = "box"
     elif operation == "time_trend":
         chart_type = "line"
     elif operation == "grouped_analysis":
@@ -78,7 +105,17 @@ def _offline_plan(question: str, frame: pd.DataFrame) -> dict:
     else:  # numeric_summary
         chart_type = "histogram"
 
+    periods = {}
+    if operation == "month_comparison":
+        explicit = sorted(set(re.findall(r"\b\d{4}-\d{2}\b", question)))
+        if explicit and len(explicit) != 2:
+            raise ValueError("Specify two months as YYYY-MM, or omit both to compare the latest recorded months.")
+        if explicit:
+            periods = dict(baseline_month=explicit[0], comparison_month=explicit[1])
+        elif re.search(r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", q):
+            raise ValueError("Enter both month names as YYYY-MM to choose the comparison.")
     return {
+        **periods,
         "operation": operation,
         "value_column": value_column,
         "group_column": group_column,
@@ -89,73 +126,28 @@ def _offline_plan(question: str, frame: pd.DataFrame) -> dict:
 
 
 def _plan_node(state: AnalysisState) -> dict[str, Any]:
+    direct = scalar_plan(state["question"], state["dataframe"])
+    if direct:
+        return {"plan": direct, "trace": _trace(state, "Planner", "Matched the requested measure, aggregation and row scope.")}
     # Offline mode: use keyword-based planner
-    if state.get("offline"):
-        frame = state["dataframe"]
-        plan = _offline_plan(state["question"], frame)
-        return {
-            "plan": plan,
-            "trace": _trace(state, "Planner (offline)", f"Selected {plan['operation']} on {plan['value_column']}."),
-        }
-
     frame = state["dataframe"]
-    numeric = frame.select_dtypes(include="number").columns.tolist()
-    if not numeric:
-        raise ValueError("This question needs a numeric column, but the dataset has none.")
-    non_numeric = frame.select_dtypes(exclude="number").columns.tolist()
-    schema = {str(column): str(frame[column].dtype) for column in frame.columns}
-    tool = {
-        "type": "function",
-        "function": {
-            "name": "select_analysis",
-            "description": "Choose one supported deterministic analysis for the user's question.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "operation": {"type": "string", "enum": ["numeric_summary", "grouped_analysis", "time_trend"]},
-                    "value_column": {"type": "string", "enum": numeric},
-                    "group_column": {"type": "string", "enum": non_numeric + [""]},
-                    "date_column": {"type": "string", "enum": non_numeric + [""]},
-                    "aggregation": {"type": "string", "enum": ["sum", "average"]},
-                    "chart_type": {"type": "string", "enum": ["bar", "pie", "line", "histogram"]},
-                },
-                "required": ["operation", "value_column", "group_column", "date_column", "aggregation", "chart_type"],
-            },
-        },
+    plan = _offline_plan(state["question"], frame)
+    return {
+        "plan": plan,
+        "trace": _trace(state, "Planner (offline)", f"Selected {plan['operation']} on {plan['value_column']}."),
     }
-    response = state["client"].chat.completions.create(
-        model=state["model"],
-        temperature=0,
-        tool_choice="required",
-        tools=[tool],
-        messages=[
-            {"role": "system", "content": (
-                "You are the analysis planner. Choose one supported analysis based only on the question and schema. "
-                "Never invent a column. For grouping use grouped_analysis; for change over time use time_trend; "
-                "for a single-column description use numeric_summary. Choose a suitable chart."
-            )},
-            {"role": "user", "content": json.dumps({"question": state["question"], "schema": schema})},
-        ],
-    )
-    calls = response.choices[0].message.tool_calls or []
-    if not calls or calls[0].function.name != "select_analysis":
-        raise ValueError("The planner did not return a supported analysis plan.")
-    plan = json.loads(calls[0].function.arguments)
-    if plan.get("value_column") not in numeric:
-        raise ValueError("The plan selected a column that is not numeric.")
-    operation = plan.get("operation")
-    if operation == "grouped_analysis" and plan.get("group_column") not in non_numeric:
-        raise ValueError("The plan selected an invalid grouping column.")
-    if operation == "time_trend" and plan.get("date_column") not in non_numeric:
-        raise ValueError("The plan selected an invalid date column.")
-    return {"plan": plan, "trace": _trace(state, "Planner", f"Selected {operation} on {plan['value_column']}.")}
+
 
 
 def _analysis_node(state: AnalysisState) -> dict[str, Any]:
     frame, plan = state["dataframe"], state["plan"]
     value_column = plan["value_column"]
     operation = plan["operation"]
-    if operation == "numeric_summary":
+    if operation == "scalar":
+        result = scalar_result(frame, plan)
+    elif operation in ACTIONS:
+        result = calculate(frame, plan)
+    elif operation == "numeric_summary":
         values = frame[value_column].dropna()
         if values.empty:
             raise ValueError(f"Column '{value_column}' has no numeric values.")
@@ -164,7 +156,7 @@ def _analysis_node(state: AnalysisState) -> dict[str, Any]:
     elif operation == "grouped_analysis":
         group_column = plan["group_column"]
         grouped = frame.groupby(group_column, dropna=False)[value_column]
-        values = grouped.sum() if plan["aggregation"] == "sum" else grouped.mean()
+        values = grouped.sum(min_count=1) if plan["aggregation"] == "sum" else grouped.mean()
         result = {"operation": operation, "group_column": group_column, "value_column": value_column,
                   "aggregation": plan["aggregation"], "groups": [
                       {"label": str(label), "value": float(value)} for label, value in values.items() if pd.notna(value)
@@ -173,12 +165,17 @@ def _analysis_node(state: AnalysisState) -> dict[str, Any]:
         date_column = plan["date_column"]
         dates = pd.to_datetime(frame[date_column], errors="coerce", format="mixed")
         trend = pd.DataFrame({"Date": dates, "Value": frame[value_column]}).dropna()
-        trend = trend.groupby("Date", as_index=False)["Value"].sum().sort_values("Date")
+        total = float(trend["Value"].sum())
+        grouped = trend.groupby("Date")["Value"]
+        trend = grouped.mean() if plan["aggregation"] == "average" else grouped.sum()
         if trend.empty:
             raise ValueError(f"Column '{date_column}' has no usable dates paired with '{value_column}'.")
         result = {"operation": operation, "date_column": date_column, "value_column": value_column,
-                  "points": int(len(trend)), "start": trend["Date"].min().isoformat(),
-                  "end": trend["Date"].max().isoformat(), "total": float(trend["Value"].sum())}
+                  "points": int(len(trend)), "start": trend.index.min().isoformat(),
+                  "end": trend.index.max().isoformat(), "total": total,
+                  "aggregation": plan["aggregation"], "series": [
+                      {"date": day.isoformat(), "value": float(value)} for day, value in trend.items()
+                  ]}
     elif operation == "correlation":
         numerics = frame.select_dtypes(include="number")
         if numerics.shape[1] < 2:
@@ -186,8 +183,10 @@ def _analysis_node(state: AnalysisState) -> dict[str, Any]:
         corr = numerics.corr()
         pairs = [
             {"col_a": a, "col_b": b, "r": round(float(corr.loc[a, b]), 4)}
-            for a in corr.columns for b in corr.columns if a < b
+            for i, a in enumerate(corr.columns) for b in corr.columns[i + 1:] if pd.notna(corr.loc[a, b])
         ]
+        if not pairs:
+            raise ValueError("No pair has enough overlapping, varying values for correlation.")
         result = {"operation": operation, "pairs": pairs, "columns": list(numerics.columns)}
     elif operation == "outlier_detection":
         values = frame[value_column].dropna()
@@ -215,7 +214,9 @@ def _visualizer_node(state: AnalysisState) -> dict[str, Any]:
     value_column = plan["value_column"]
     chart_type = plan["chart_type"]
     figure = None
-    if operation == "numeric_summary" and chart_type == "histogram":
+    if operation in ACTIONS:
+        figure = figure_for(result)
+    elif operation == "numeric_summary" and chart_type == "histogram":
         figure = px.histogram(frame, x=value_column, title=f"Distribution of {value_column}")
     elif operation == "grouped_analysis":
         values = pd.Series(
@@ -227,10 +228,8 @@ def _visualizer_node(state: AnalysisState) -> dict[str, Any]:
         else:
             figure = px.bar(chart_frame, x=plan["group_column"], y="Value")
     elif operation == "time_trend":
-        dates = pd.to_datetime(frame[plan["date_column"]], errors="coerce", format="mixed")
-        trend = pd.DataFrame({"Date": dates, "Value": frame[value_column]}).dropna()
-        trend = trend.groupby("Date", as_index=False)["Value"].sum().sort_values("Date")
-        figure = px.line(trend, x="Date", y="Value", markers=True, title=f"{value_column} over time")
+        trend = pd.DataFrame(result["series"])
+        figure = px.line(trend, x="date", y="value", markers=True, title=f"{value_column} over time")
     elif operation == "correlation":
         numerics = frame.select_dtypes(include="number")
         corr = numerics.corr()
@@ -259,72 +258,59 @@ def _validation_node(state: AnalysisState) -> dict[str, Any]:
 
 
 def _report_node(state: AnalysisState) -> dict[str, Any]:
-    if state.get("offline"):
-        op = state["result"]["operation"]
-        col = state["result"].get("column") or state["result"].get("value_column", "")
-        templates = {
-            "numeric_summary": f"The numeric summary shows the count, mean, minimum, and maximum values for '{col}'. These descriptive statistics help understand the central tendency and spread of the data.",
-            "grouped_analysis": f"The grouped analysis aggregated '{col}' across categories. The result shows how values differ between groups, which helps identify which group contributes the most.",
-            "time_trend": f"The time trend analysis shows how '{col}' changed over time. Look for patterns such as growth, seasonality, or sudden changes.",
-            "correlation": "The correlation heatmap shows how strongly pairs of numeric columns are related. Values near +1 indicate a strong positive relationship, near -1 a strong negative one, and near 0 means little linear relationship.",
-            "outlier_detection": f"Outlier detection used the IQR (interquartile range) method on '{col}'. Points outside 1.5×IQR from the quartiles are flagged as outliers.",
-        }
-        explanation = templates.get(op, "Analysis completed. See the computed result below.")
-        return {"explanation": explanation, "trace": _trace(state, "Reporter (offline)", "Generated a template explanation from the computed result.")}
-
-    response = state["client"].chat.completions.create(
-        model=state["model"],
-        temperature=0.2,
-        messages=[
-            {"role": "system", "content": (
-                "Explain the user's analysis in plain language using only the supplied computed result. "
-                "Do not invent numbers, causes, or recommendations. State when the result is descriptive, not causal."
-            )},
-            {"role": "user", "content": json.dumps({"question": state["question"], "computed_result": state["result"]})},
-        ],
-    )
-    explanation = response.choices[0].message.content or "The calculation completed; see the verified result below."
-    return {"explanation": explanation, "trace": _trace(state, "Reporter", "Prepared an explanation grounded in the computed result.")}
-
-
-def build_workflow():
-    graph = StateGraph(AnalysisState)
-    graph.add_node("planner", _plan_node)
-    graph.add_node("analyst", _analysis_node)
-    graph.add_node("validator", _validation_node)
-    graph.add_node("visualizer", _visualizer_node)
-    graph.add_node("reporter", _report_node)
-    graph.add_edge(START, "planner")
-    graph.add_edge("planner", "analyst")
-    graph.add_edge("analyst", "validator")
-    graph.add_edge("validator", "visualizer")
-    graph.add_edge("visualizer", "reporter")
-    graph.add_edge("reporter", END)
-    return graph.compile()
+    if state["result"]["operation"] == "scalar":
+        result = state["result"]
+        stat = "Total" if result["aggregation"] == "sum" else "Average"
+        scope = result.get("filter")
+        label = f"{scope['column']} = {scope['value']}" if scope else "all selected rows"
+        explanation = (f"{stat} {result['value_column']} · {label} · {result['matching_rows']:,} matching rows"
+                       f" · {result['value']:,.10g}")
+        if result["values_used"] < result["matching_rows"]:
+            explanation += f" ({result['values_used']} nonblank values used)"
+        return {"explanation": explanation, "trace": _trace(state, "Reporter", "Reported the verified scalar calculation.")}
+    result = state["result"]
+    op = result["operation"]
+    if op in ACTIONS:
+        explanation = takeaway(result)
+    elif op == "grouped_analysis":
+        groups = result["groups"]
+        if not groups:
+            raise ValueError("No groups contain numeric values.")
+        lowest = bool(re.search(r"\b(lowest|least|smallest|minimum)\b", state["question"], re.I))
+        extreme = (min if lowest else max)(row["value"] for row in groups)
+        labels = ", ".join(row["label"] for row in groups if row["value"] == extreme)
+        stat = "total" if result["aggregation"] == "sum" else "average"
+        direction = "lowest" if lowest else "highest"
+        explanation = f"The {direction} {stat} {result['value_column']} is {extreme:,.6g} ({labels})."
+    elif op == "numeric_summary":
+        explanation = (f"{result['column']} averages {result['mean']:,.6g} across {result['count']:,} values, "
+                       f"ranging from {result['minimum']:,.6g} to {result['maximum']:,.6g}.")
+    elif op == "time_trend":
+        first, last = result["series"][0], result["series"][-1]
+        stat = "Total" if result["aggregation"] == "sum" else "Average"
+        explanation = (f"{stat} {result['value_column']} was {first['value']:,.6g} on {first['date']} "
+                       f"and {last['value']:,.6g} on {last['date']}.")
+    elif op == "correlation":
+        pair = max(result["pairs"], key=lambda pair: abs(pair["r"]))
+        explanation = f"The strongest observed linear correlation is between {pair['col_a']} and {pair['col_b']} (r = {pair['r']})."
+    else:
+        explanation = f"{result['outlier_count']} of {result['total_rows']} values in {result['column']} fall outside the IQR fences."
+    return {"explanation": explanation, "trace": _trace(state, "Reporter (offline)", "Generated a template explanation from the computed result.")}
 
 
-def run_analysis(question: str, dataframe: pd.DataFrame, api_key: str, model: str = "openai/gpt-oss-20b") -> AnalysisState:
-    if not api_key:
-        raise ValueError("Set GROQ_API_KEY to enable the AI analyst.")
-    client = Groq(api_key=api_key)
-    workflow = build_workflow()
-    return workflow.invoke({
-        "question": question,
-        "dataframe": dataframe,
-        "client": client,
-        "model": model,
-        "trace": [],
-    })
+
+def prepare_analysis(question: str, dataframe: pd.DataFrame) -> AnalysisState:
+    state = AnalysisState(question=question, dataframe=dataframe, trace=[])
+    state.update(_plan_node(state))
+    return state
+
+
+def execute_analysis(prepared: AnalysisState) -> AnalysisState:
+    state = prepared.copy()
+    for stage in (_analysis_node, _validation_node, _visualizer_node, _report_node):
+        state.update(stage(state))
+    return state
 
 
 def run_offline_analysis(question: str, dataframe: pd.DataFrame) -> AnalysisState:
-    """Run the full workflow with no API key using the keyword-based planner."""
-    workflow = build_workflow()
-    return workflow.invoke({
-        "question": question,
-        "dataframe": dataframe,
-        "client": None,
-        "model": "",
-        "offline": True,
-        "trace": [],
-    })
+    return execute_analysis(prepare_analysis(question, dataframe))

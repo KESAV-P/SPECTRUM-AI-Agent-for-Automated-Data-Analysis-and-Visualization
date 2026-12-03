@@ -20,6 +20,25 @@ def run_with_upload(filename, content, mime_type="text/csv"):
 
 
 class AppWorkflowTests(unittest.TestCase):
+    def test_sample_to_analyst_without_upload(self):
+        app = AppTest.from_file(str(ROOT / "app.py")).run()
+        self.assertEqual(app.session_state["dataset_name"], "Sample sales")
+        self.assertEqual([tab.label for tab in app.tabs], ["Planning", "Create & work", "Testing & debugging"])
+        self.assertTrue(app.get("plotly_chart"))
+        next(item for item in app.button if item.label == "Summarize sales").click().run()
+        self.assertEqual(app.text_input[0].value, "Summarize sales")
+        next(item for item in app.button if item.label == "Analyze question").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["last_analysis"]["result"]["column"], "sales")
+
+    def test_switch_from_upload_back_to_sample(self):
+        app = run_with_upload("orders.csv", b"city,orders\nChennai,3\n")
+        self.assertEqual(app.metric[0].value, "1")
+        next(item for item in app.button if item.label == "Use sample sales instead").click().run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["dataset_name"], "Sample sales")
+        self.assertEqual(app.metric[0].value, "12")
+
     def test_sample_dataset_profile_summary_and_trend(self):
         app = run_with_upload("sample_sales.csv", SAMPLE.read_bytes())
 

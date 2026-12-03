@@ -1,63 +1,12 @@
-import json
 import unittest
-from types import SimpleNamespace
+from pathlib import Path
 
 import pandas as pd
 
-from agentic_workflow import build_workflow
-
-
-class FakeCompletions:
-    def __init__(self, plan):
-        self.plan = plan
-        self.calls = 0
-
-    def create(self, **kwargs):
-        self.calls += 1
-        if self.calls == 1:
-            tool_call = SimpleNamespace(
-                function=SimpleNamespace(name="select_analysis", arguments=json.dumps(self.plan))
-            )
-            message = SimpleNamespace(tool_calls=[tool_call])
-        else:
-            message = SimpleNamespace(content="The total is based on the calculated dataset values.")
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+from agentic_workflow import run_offline_analysis
 
 
 class AgentWorkflowTests(unittest.TestCase):
-    def run_fake_workflow(self, plan):
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions(plan)))
-        graph = build_workflow()
-        return graph.invoke({
-            "question": "Which region has the most sales?",
-            "dataframe": pd.DataFrame({"region": ["North", "South", "North"], "sales": [10, 5, 7], "profit": [2, 1, 3]}),
-            "client": fake_client,
-            "model": "test-model",
-            "trace": [],
-        })
-
-    def test_grouped_analysis_runs_through_visible_workflow(self):
-        result = self.run_fake_workflow({
-            "operation": "grouped_analysis", "value_column": "sales", "group_column": "region",
-            "date_column": "", "aggregation": "sum", "chart_type": "bar",
-        })
-        self.assertEqual(result["result"]["groups"], [{"label": "North", "value": 17.0}, {"label": "South", "value": 5.0}])
-        self.assertEqual(
-            [step["step"] for step in result["trace"]],
-            ["Planner", "Analyst", "Validator", "Visualizer", "Reporter"],
-        )
-        self.assertEqual(result["explanation"], "The total is based on the calculated dataset values.")
-        self.assertIsNotNone(result["figure"])
-
-    def test_invalid_model_selected_column_is_rejected_before_analysis(self):
-        with self.assertRaisesRegex(ValueError, "not numeric"):
-            self.run_fake_workflow({
-                "operation": "numeric_summary", "value_column": "__import__", "group_column": "",
-                "date_column": "", "aggregation": "sum", "chart_type": "histogram",
-            })
-
-    # --- New offline tests ---
-
     def test_offline_numeric_summary_runs_without_api_key(self):
         from agentic_workflow import run_offline_analysis
         df = pd.DataFrame({"region": ["North", "South", "North"], "sales": [10, 5, 7]})
@@ -96,22 +45,29 @@ class AgentWorkflowTests(unittest.TestCase):
         df = pd.DataFrame({"order_date": dates, "sales": [100, 200, 150]})
         from agentic_workflow import run_offline_analysis
         result = run_offline_analysis("How do sales change over time by order_date?", df)
-        # either time_trend or numeric_summary is valid offline
-        self.assertIn(result["result"]["operation"], ["time_trend", "numeric_summary", "grouped_analysis"])
+        self.assertEqual(result["result"]["operation"], "time_trend")
         self.assertFalse(result.get("error"))
 
-    def test_correlation_operation_via_mocked_workflow(self):
-        result = self.run_fake_workflow({
-            "operation": "correlation",
-            "value_column": "sales",
-            "group_column": "",
-            "date_column": "",
-            "aggregation": "sum",
-            "chart_type": "heatmap",
-        })
-        self.assertEqual(result["result"]["operation"], "correlation")
-        self.assertIn("pairs", result["result"])
+    def test_documented_questions_use_named_columns(self):
+        from agentic_workflow import run_offline_analysis
+        frame = pd.read_csv(Path(__file__).resolve().parents[1] / "data/sample_sales.csv")
+        result = run_offline_analysis("Which region has the highest total sales?", frame)
+        self.assertIn({"label": "West", "value": 5550}, result["result"]["groups"])
+        self.assertIn("West", result["explanation"])
+        result = run_offline_analysis("What is the average profit by product?", frame)
+        self.assertEqual(result["result"]["group_column"], "product")
+        self.assertEqual(result["result"]["value_column"], "profit")
+        self.assertIn({"label": "Desk", "value": 380}, result["result"]["groups"])
 
+    def test_average_trend_agrees_with_chart(self):
+        from agentic_workflow import run_offline_analysis
+        frame = pd.DataFrame({"date": ["2025-01-01"] * 2, "sales": [10, 30]})
+        result = run_offline_analysis("Average sales over time", frame)
+        self.assertEqual(result["result"]["series"][0]["value"], 20)
+        self.assertEqual(list(result["figure"].data[0].y), [20])
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_constant_column_does_not_hide_valid_correlations(self):
+        from agentic_workflow import run_offline_analysis
+        frame = pd.DataFrame({"a": [1, 2], "b": [2, 4], "constant": [3, 3]})
+        result = run_offline_analysis("Show correlations", frame)
+        self.assertEqual(result["result"]["pairs"], [{"col_a": "a", "col_b": "b", "r": 1}])

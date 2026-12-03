@@ -1,0 +1,62 @@
+# SPECTRUM production implementation plan
+
+## Decision and scope
+
+Start with a private, invite-only student/faculty pilot. The first release should let someone upload a supported table, ask a supported question, inspect the contributing records, return to the result later and delete their data. Assume private ownership by default. Sharing, external model use and retention need explicit product decisions. For a local-only classroom demo, prioritize answer correctness, safe files and reproducible setup; cloud identity and durable multi-user storage belong to the hosted milestone.
+
+Reviewed the working checkout on 2 December 2026, including uncommitted changes. All 32 existing tests passed on Python 3.14.4. The review covered source, dependencies, tests and repository deployment files. Hosted infrastructure, live Groq behavior, throughput, assistive-technology usability and backup recovery remain unverified. This is an engineering review, not a penetration test or compliance certification.
+
+## What works today
+
+Streamlit provides a working upload-to-chart flow. Pandas computes the numbers locally. The model selects from named operations; the application does not execute model-generated Python. Offline operation, selection-linked record inspection, month reconciliation and integration tests are assets to retain. The codebase is small enough to improve without a frontend rewrite.
+
+## Gaps ranked by release impact
+
+| Priority and area | Evidence in this checkout | Consequence and implementation |
+|---|---|---|
+| P0 · Intent and correctness | On sample_sales.csv, “What is total sales?” returned the mean 1,375 instead of the sum 16,500. “What is average profit in West?” returned the overall mean 296.364 instead of 370. “Forecast next month's sales” returned a historical summary. | A calculation can be numerically valid and still answer the wrong question. Add explicit measure, aggregation, predicates, date scope and unsupported/clarification outcomes. Echo the interpreted scope. |
+| P0 · Validation parity | agentic_workflow.py defaults to the first numeric column; the validator checks finite numbers. Guided analysis calls calculate directly, while online planning validates selected fields before execution. Date recognition differs between guided and offline modes. | Introduce one typed plan and one validation/execution entry point. Check operator/column compatibility, missing-value rules, matching rows and aggregation invariants for every mode. |
+| P0 · Identity and access | app.py exposes pages; dataset_picker.py and pages/agent.py use session state. No application user, workspace membership or ownership policy was found. | For hosting, add OIDC sign-in and server-side authorization on every dataset, run, export and delete. Test denied access between two accounts. No cross-user disclosure was demonstrated by this review. |
+| P0 · File ingestion and export | The picker limits uploads to CSV/XLSX and 25 MB, dispatches by suffix and parses in the app process. Both CSV export paths call to_csv directly. | Validate content and spreadsheet structure, bound expanded bytes, rows, columns, cells, time and memory. Keep original values internal. Provide spreadsheet-safe exports for untrusted text and headers. Preserve numeric negatives and test the target spreadsheet clients. Include built-in table downloads in the review. |
+| P0 · External AI and privacy | With a configured key, online mode is the default in Ask a question. Groq receives the question and schema, then the question and computed result. Group labels can contain names and small groups can reveal individual information. | Default to local mode; require workspace policy and explicit user choice for external processing. Minimize fields, suppress identifying labels when necessary, cap outgoing payloads and test actual request bodies using a fake client. Keep provider credentials server-side and out of logs. |
+| P1 · Durable, reproducible work | History, datasets and figures live in session state. Filter changes clear history. A checkout also contains untracked modules required by the app. | Establish a reviewed source baseline. Persist owner-scoped dataset versions and runs. Record filters, exclusions, plan, engine version, model identifier and result. An authorized user should be able to reopen the same calculation after restart. |
+| P1 · Reliability, performance and cost | Parsing, correlations, chart generation, exports and model requests happen in the interactive flow. Chart rendering limits do not bound all calculation or serialization costs. Raw exception text is displayed by the analyst. | Apply per-user quotas, stage deadlines, bounded result sizes and provider budgets. Render local calculations if reporting fails. Return actionable errors with a reference ID; keep redacted diagnostics server-side. Profile before adding workers. |
+| P1 · Delivery and operations | Six direct requirements have broad version ranges. No lockfile, CI pipeline, deployment manifest, operational telemetry or recovery procedure was found in the checkout. | Pin the runtime and transitive dependencies, run quality and dependency checks on pull requests, build once, promote the same artifact and retain the previous version. Monitor failures, latency, memory, external spend and recovery. |
+| P1 · UX and accessibility | Interactive charts and text/row alternatives exist. Tests exercise Streamlit widgets and simulated events; they do not establish keyboard, screen-reader or mobile usability. | Show metric, units, grouping, time zone, filter and sample size with results. Provide accessible tables, non-color cues, equivalent keyboard actions and meaningful loading, empty, denied and failure states. Validate with student and faculty users. |
+
+## Architecture and data ownership
+
+Keep Streamlit as the UI and deploy one Python application initially. Extract ordinary Python services that accept an authenticated actor, dataset version and validated request. The UI should own selection state, not authorization or calculation rules. Route guided controls, rule-based questions and Groq tool responses through the same service. Bound and validate model output as untrusted input; only allow named read-only analysis operations. Send structured quantities to a deterministic reporter first. Make generated commentary optional and preserve the verified result on failure.
+
+For the hosted pilot, use a relational database for users, memberships, dataset metadata and runs, plus private object storage for uploaded tables and large results. Suggested relationships: a workspace has members and datasets; a dataset has immutable versions; each run points to one version and stores the exact filters and plan. Apply authorization before storage reads and download issuance. Version schema migrations. On deletion, revoke access immediately and remove objects, derived results and temporary files according to the agreed retention window; document backup expiry. Record audit events without raw rows, prompts or provider secrets.
+
+Keep the first deployment small. Add a background worker only when measured workloads outlive the interaction budget or require crash recovery. Give jobs an idempotency key, bounded retries, cancellation and explicit states. Cache by workspace, dataset version, plan, filters and engine version. Recheck access before returning cached results.
+
+## Sequenced delivery
+
+Estimates assume one developer familiar with Python, working regularly, with a managed identity provider and storage available. These are planning ranges, not delivery commitments.
+
+| Milestone | Work and dependency | Exit evidence |
+|---|---|---|
+| 0 · Baseline and product contract · 2–3 days | Review and version required local files, choose supported runtime, lock dependencies, set up CI. Define supported questions, spreadsheet semantics, pilot audience, expected concurrency, data handling and success criteria. | A clean checkout on macOS and Linux starts the sample app, loads its styles and passes the suite. Document assumptions about currency, dates, missing cells and user roles. |
+| 1 · Trustworthy analyst · 1–2 weeks | Implement typed plan and result objects, scoped filtering, a clarification step and deterministic facts. Consolidate guided/offline/online execution. Build labeled anonymized fixtures including ties, absent groups, zero baselines, missing values, mixed dates and ambiguous questions. | Sample total is 16,500; West average profit is 370; forecasting returns an unsupported outcome. Equivalent plans agree across entry points. Test both the chosen plan and the answer. |
+| 2 · Safe single-user workflow · 1–2 weeks | Build bounded ingestion and central export policy. Add import preview, column-type overrides, limits, redacted errors, provider consent, payload budgeting, timeouts and local fallback. | Malformed/oversized inputs fail within a measured budget. Spreadsheet exports preserve text safely. Offline tests record zero external requests. Provider outage preserves the local calculation without duplicate charges from application retries. |
+| 3 · Private multi-user pilot · 2–3 weeks | Add OIDC and resource authorization before persistence. Implement the data model, private storage, migration scripts, run replay, expiry, deletion and audit events. Store secrets outside source; use TLS and least-privileged service identities. | Two accounts cannot read, export or delete each other's datasets or results. Refresh/restart preserves owned work. Delete removes derived access too. Restore an isolated backup and verify a known run. |
+| 4 · Operable release · 1–2 weeks | Create staging, release/rollback procedure, structured logs, dashboards and alert ownership. Benchmark representative narrow, wide and high-cardinality data with concurrent users. Test browser, keyboard and mobile workflows. Pilot with real users and revise limits. | Repeatable deployment and rollback, recorded load results on specified hardware, recovery drill and a pilot report. Assign an owner and response procedure for data exposure, provider outage and failed releases. |
+
+## Verification and pilot scorecard
+
+- **Correctness:** Assemble 50–100 labeled questions across at least three domains, e.g. sales, attendance and survey results. Keep a held-out set. Score intent, measure, filter and aggregation separately from numeric accuracy. Require exact expected answers for supported deterministic fixtures (document float tolerances). Track false confident answers and clarification rate separately.
+- **Security:** Exercise allow/deny policy at the service level, including expired access, cross-account exports, deletion and caches. Test parser and export policies with benign boundary fixtures. Review dependency advisories and secret scans. Review provider payloads, log redaction and secret rotation in staging.
+- **Performance:** Proposed starting benchmark: 100,000 rows × 10 columns and five concurrent pilot users. Measure peak RSS, import latency and p50/p95 local query latency. Start with p95 under two seconds for a warm grouped query and under ten seconds for CSV import on declared pilot hardware. Measure XLSX, cold start, rendering and provider latency separately. Adjust advertised limits to measured capacity.
+- **Usability:** Ask five representative users to import a file, choose a measure, answer a filtered question and verify a claim from source rows. Proposed pilot gate: four complete all four tasks unaided, with no critical keyboard or mobile blockers.
+- **Operations:** Inject a provider timeout, restart an in-progress run, restore a dataset and roll back one release. Check that alerts reach an owner, users see useful status and retries do not duplicate saved work. Agree recovery time, acceptable data loss and hosting budget with the pilot owner.
+
+## First pull request
+
+Take the three reproduced questions above and write failing regression tests. Implement total aggregation, a categorical equality filter and a clear unsupported response for forecasting. Display the effective filter, aggregation and number of matching rows beside the answer. Run the original suite and new fixtures against a clean install. This gives the project a small, demonstrable improvement while establishing the contract for later work.
+
+## References
+
+- [OWASP file upload guidance](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
+- [Streamlit OIDC authentication](https://docs.streamlit.io/develop/concepts/connections/authentication)

@@ -1,0 +1,17 @@
+[theme]
+base = "light"
+primaryColor = "#944427"
+backgroundColor = "#F8F6EF"
+secondaryBackgroundColor = "#EFEEE5"
+textColor = "#242820"
+borderColor = "#CDCFC3"
+font = "Avenir Next, Trebuchet MS, Verdana, sans-serif"
+headingFont = "Baskerville, Palatino Linotype, Georgia, serif"
+baseRadius = "0.1875rem"
+chartCategoricalColors = ["#944427", "#72796D", "#A3A597", "#40473C", "#B5AB97", "#786B60"]
+
+[browser]
+gatherUsageStats = false
+
+[server]
+address = "127.0.0.1"
